@@ -61,6 +61,29 @@ $tts = "D:\Tools\vieneu-tts\repo\local-service\tts.py"
 - Nếu stream bị đứt giữa chừng, file tạm `*.wav.part` bị xóa và lệnh trả mã 1;
   không có file WAV hỏng nào được để lại.
 
+## Giọng riêng (clone giọng)
+
+Clone giọng của bạn từ một clip **3–8 giây** (wav, m4a, mp3, flac, ogg...; m4a/mp3
+cần `ffmpeg` trong PATH). Clip được chuyển sang WAV, cắt khoảng lặng, khử nhiễu,
+và chỉ khoảng 8 giây đầu được dùng.
+
+```powershell
+& $py $tts --add-voice "Giọng của tôi" --clip C:\duong\dan\giong-toi.m4a --description "Giọng tự thu"
+& $py $tts --text "Xin chào." --voice "Giọng của tôi" --out chao.wav
+& $py $tts --remove-voice "Giọng của tôi"
+```
+
+- Giọng được lưu ở `ROOT\voices\` (clip WAV + `voices.json`), **ngoài repo** nên
+  không bao giờ bị commit. Mỗi lần server khởi động, các giọng này được đăng ký
+  lại (mất thêm vài giây).
+- Thêm lại cùng tên sẽ thay giọng cũ. Không được trùng tên giọng có sẵn.
+- `--no-denoise` nếu clip đã sạch.
+- Mẹo thu: phòng yên tĩnh, bắt đầu nói ngay, đọc liền 1–2 câu tiếng Việt với đúng
+  phong cách bạn muốn (model bắt chước cả cách đọc của clip). Không cần số hay
+  tiếng Anh trong clip.
+- Khi đăng ký, thư viện ghi file tạm ngắn hạn vào `%USERPROFILE%\.cache\vieneu\tmp`
+  (bị xóa ngay sau đó).
+
 ## Tắt server thủ công
 
 ```powershell
@@ -100,7 +123,11 @@ Các biến khác của `apps/openai_speech.py` (`VIENEU_BACKEND`, `VIENEU_MAX_S
 & $py $tts --stop
 Remove-Item -Recurse -Force "$env:USERPROFILE\.claude\skills\vieneu-tts"
 Remove-Item -Recurse -Force D:\Tools\vieneu-tts
+Remove-Item -Recurse -Force "$env:USERPROFILE\.cache\vieneu" -ErrorAction SilentlyContinue
 ```
+
+Lưu ý: lệnh thứ ba xóa cả các giọng riêng trong `D:\Tools\vieneu-tts\voices\`.
+Muốn giữ chúng thì chép thư mục đó ra trước.
 
 Không có biến môi trường, dịch vụ Windows hay tác vụ hẹn giờ nào cần dọn thêm.
 Nếu venv được tạo từ một Python có sẵn trên máy (xem `home` trong

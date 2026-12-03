@@ -33,6 +33,15 @@ D:/Tools/vieneu-tts/repo/.venv/Scripts/python.exe D:/Tools/vieneu-tts/repo/local
 D:/Tools/vieneu-tts/repo/.venv/Scripts/python.exe D:/Tools/vieneu-tts/repo/local-service/tts.py --text "Bản tin hôm nay." --voice "Mai Anh" --out "news.wav"
 ```
 
+Custom (cloned) voices saved on this machine show up in `--list-voices` as
+"saved custom voice". If the user asks for "my voice" / "giọng của tôi", look
+there and pass that name with `--voice`. To save a new one from a 3–8 s clip
+(only when the user asks and provides the clip):
+
+```
+D:/Tools/vieneu-tts/repo/.venv/Scripts/python.exe D:/Tools/vieneu-tts/repo/local-service/tts.py --add-voice "Tên giọng" --clip "path/to/clip.m4a"
+```
+
 ## Rules
 
 - On success the **last line of stdout is the absolute path of the WAV**; progress

@@ -27,6 +27,8 @@ DEFAULT_IDLE_MINUTES = 60.0
 LOG_DIR = ROOT / "logs"
 TMP_DIR = ROOT / "tmp"
 OUTPUT_DIR = ROOT / "output"
+VOICES_DIR = ROOT / "voices"          # your own voices: clips + voices.json (never in the repo)
+VOICES_MANIFEST = VOICES_DIR / "voices.json"
 PID_FILE = TMP_DIR / "server.pid"
 START_LOCK = TMP_DIR / "server-start.lock"
 
@@ -69,6 +71,24 @@ def idle_minutes() -> float:
     except ValueError:
         v = DEFAULT_IDLE_MINUTES
     return v if v > 0 else DEFAULT_IDLE_MINUTES
+
+
+def load_voices() -> dict:
+    """Saved custom voices: {name: {"file": ..., "description": ..., "denoise": bool}}."""
+    import json
+    try:
+        data = json.loads(VOICES_MANIFEST.read_text(encoding="utf-8"))
+        return dict(data.get("voices") or {})
+    except (OSError, ValueError):
+        return {}
+
+
+def save_voices(voices: dict) -> None:
+    import json
+    VOICES_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = VOICES_MANIFEST.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"voices": voices}, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, VOICES_MANIFEST)
 
 
 def venv_python() -> Path:

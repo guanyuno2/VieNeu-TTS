@@ -14,6 +14,7 @@ import argparse
 import http.client
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -287,6 +288,139 @@ def synthesize(text: str, out: Path, voice: str | None) -> None:
             conn.close()
 
 
+# ── custom voices ────────────────────────────────────────────────────────────
+
+# Same rule as apps/openai_speech.py (_VOICE_NAME).
+_VOICE_NAME = re.compile(r"[^\W_][\w .\-]{0,63}")
+_CLIP_EXTS = {".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".mp4", ".wma", ".opus", ".webm"}
+_MAX_CLIP_BYTES = 20 * 1024 * 1024
+
+# Runs in the venv's Python (librosa + soundfile): decode any clip (m4a/mp3 via
+# ffmpeg) to 16-bit mono WAV. The library reads references with soundfile,
+# which cannot open m4a.
+_CONVERT = r"""
+import sys, warnings
+warnings.filterwarnings("ignore")
+import librosa, soundfile as sf
+y, sr = librosa.load(sys.argv[1], sr=None, mono=True)
+if len(y) < sr * 1.0:
+    sys.exit("clip is shorter than 1 second")
+sf.write(sys.argv[2], y, sr, subtype="PCM_16")
+print(f"{len(y)/sr:.2f}")
+"""
+
+
+def _voice_file(name: str) -> str:
+    import hashlib
+    return f"voice-{hashlib.sha1(name.encode('utf-8')).hexdigest()[:12]}.wav"
+
+
+def _multipart(fields: dict, file_field: str, filename: str, data: bytes) -> tuple[bytes, str]:
+    import uuid
+    b = f"----vieneu{uuid.uuid4().hex}"
+    parts = []
+    for k, v in fields.items():
+        parts.append(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode("utf-8"))
+    parts.append(f'--{b}\r\nContent-Disposition: form-data; name="{file_field}"; filename="{filename}"\r\n'
+                 f"Content-Type: audio/wav\r\n\r\n".encode("utf-8") + data + b"\r\n")
+    parts.append(f"--{b}--\r\n".encode("ascii"))
+    return b"".join(parts), f"multipart/form-data; boundary={b}"
+
+
+def _api(method: str, path: str, body: bytes | None = None, headers: dict | None = None,
+         timeout: float = 120) -> tuple[int, dict]:
+    conn = http.client.HTTPConnection(C.HOST, C.PORT, timeout=timeout)
+    try:
+        conn.request(method, path, body=body, headers=headers or {})
+        r = conn.getresponse()
+        raw = r.read().decode("utf-8", "replace")
+        try:
+            return r.status, json.loads(raw)
+        except ValueError:
+            return r.status, {"raw": raw}
+    finally:
+        conn.close()
+
+
+def _api_msg(body: dict) -> str:
+    err_ = body.get("error")
+    if isinstance(err_, dict):
+        return str(err_.get("message"))
+    return str(body.get("detail") or err_ or body)
+
+
+def add_voice(name: str, clip: str, description: str, denoise: bool) -> Path:
+    name = name.strip()
+    if not _VOICE_NAME.fullmatch(name):
+        raise UserError("voice name: 1-64 letters, digits, spaces, '.', '-' or '_'")
+    if description and not _VOICE_NAME.fullmatch(description):
+        raise UserError("description: 1-64 letters, digits, spaces, '.', '-' or '_'")
+    src = Path(clip).expanduser().resolve()
+    if not src.is_file():
+        raise UserError(f"clip not found: {src}")
+    if src.suffix.lower() not in _CLIP_EXTS:
+        raise UserError(f"unsupported clip type {src.suffix}; use one of {sorted(_CLIP_EXTS)}")
+    if src.stat().st_size > _MAX_CLIP_BYTES:
+        raise UserError("clip larger than 20 MB; a 3-8 second clip is enough")
+
+    C.TMP_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_wav = C.TMP_DIR / f"enroll-{os.getpid()}.wav"
+    try:
+        p = subprocess.run([str(C.venv_python()), "-I", "-c", _CONVERT, str(src), str(tmp_wav)],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           env=C.service_env(), timeout=300)
+        if p.returncode != 0 or not tmp_wav.is_file():
+            tail = (p.stderr or p.stdout).strip().splitlines()[-1:] or ["unknown error"]
+            raise UserError(f"could not decode the clip ({tail[0]}). For m4a/mp3 ffmpeg must be on PATH; "
+                            "or convert the clip to WAV first.")
+        seconds = float(p.stdout.strip() or 0)
+        if seconds > 8.5:
+            err(f"note: clip is {seconds:.1f}s; only the first ~8 s (after trimming silence) are used")
+
+        ensure_server()
+        body, ctype = _multipart({"name": name, "description": description,
+                                  "denoise": "true" if denoise else "false"},
+                                 "file", "clip.wav", tmp_wav.read_bytes())
+        status, resp = _api("POST", "/v1/voices", body, {"Content-Type": ctype}, timeout=300)
+        if status != 200:
+            msg = _api_msg(resp)
+            if status in (400, 409, 413):
+                raise UserError(f"server refused the voice: {msg}")
+            raise RuntimeError(f"server error {status}: {msg}")
+
+        C.VOICES_DIR.mkdir(parents=True, exist_ok=True)
+        dst = C.VOICES_DIR / _voice_file(name)
+        os.replace(tmp_wav, dst)
+        voices = C.load_voices()
+        voices[name] = {"file": dst.name, "description": description, "denoise": denoise,
+                        "source": src.name, "seconds": round(seconds, 2),
+                        "added": datetime.now().isoformat(timespec="seconds")}
+        C.save_voices(voices)
+        return dst
+    finally:
+        try:
+            tmp_wav.unlink()
+        except OSError:
+            pass
+
+
+def remove_voice(name: str) -> None:
+    voices = C.load_voices()
+    v = voices.pop(name, None)
+    if v is None:
+        raise UserError(f"no saved voice '{name}' (saved: {', '.join(voices) or 'none'})")
+    C.save_voices(voices)
+    try:
+        (C.VOICES_DIR / v.get("file", "")).unlink()
+    except OSError:
+        pass
+    if health() is not None:
+        from urllib.parse import quote
+        status, resp = _api("DELETE", f"/local/voices/{quote(name, safe='')}", headers={C.SHUTDOWN_HEADER: "1"})
+        if status not in (200, 404):
+            err(f"warning: running server kept the voice until restart ({status}: {_api_msg(resp)})")
+
+
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
 def main(argv=None) -> int:
@@ -302,11 +436,29 @@ def main(argv=None) -> int:
     g.add_argument("--list-voices", action="store_true", help="list the available voices")
     g.add_argument("--status", action="store_true", help="show whether the server is running")
     g.add_argument("--stop", action="store_true", help="stop the server (after running requests)")
+    g.add_argument("--add-voice", metavar="NAME", help="save your own voice from --clip (3-8 s of speech)")
+    g.add_argument("--remove-voice", metavar="NAME", help="delete a voice saved with --add-voice")
     p.add_argument("--out", help="output .wav path (default: ROOT\\output\\tts-<time>.wav)")
     p.add_argument("--voice", help="voice id from --list-voices (default: the model's default voice)")
+    p.add_argument("--clip", help="with --add-voice: audio clip (wav, m4a, mp3, flac, ogg, ...)")
+    p.add_argument("--description", default="", help="with --add-voice: short label shown in --list-voices")
+    p.add_argument("--no-denoise", action="store_true", help="with --add-voice: clip is already clean")
     a = p.parse_args(argv)
 
     try:
+        if a.add_voice is not None:
+            if not a.clip:
+                raise UserError("--add-voice needs --clip FILE")
+            t0 = time.monotonic()
+            dst = add_voice(a.add_voice, a.clip, a.description.strip(), not a.no_denoise)
+            err(f"voice '{a.add_voice.strip()}' saved in {time.monotonic() - t0:.1f}s; "
+                f"use --voice \"{a.add_voice.strip()}\"")
+            print(str(dst))
+            return 0
+        if a.remove_voice is not None:
+            remove_voice(a.remove_voice.strip())
+            err(f"voice '{a.remove_voice.strip()}' removed")
+            return 0
         if a.status:
             h = health()
             print(json.dumps(h, ensure_ascii=False) if h else "not running")
@@ -314,7 +466,10 @@ def main(argv=None) -> int:
         if a.stop:
             return stop_server()
         if a.list_voices:
+            saved = C.load_voices()
             for v in list_voices():
+                if v["id"] in saved:
+                    v["gender"] = "saved custom voice"
                 extra = ", ".join(x for x in (v.get("gender"), v.get("description")) if x)
                 aliases = v.get("aliases") or []
                 print(f"{v['id']}" + (f"  ({extra})" if extra else "")

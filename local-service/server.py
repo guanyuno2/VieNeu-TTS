@@ -14,6 +14,9 @@ which frees the GPU memory.
 * Shutdown is graceful: uvicorn's ``should_exit`` is set.
 * ``POST /local/shutdown`` (with header ``X-VieNeu-Local: 1``) asks for the
   same graceful shutdown once no speech request is running.
+* Voices saved with ``tts.py --add-voice`` (ROOT\\voices\\voices.json) are
+  enrolled again at every start, before the port opens; ``DELETE
+  /local/voices/{name}`` (same header) removes one from the running server.
 
 Logs go to ROOT\\logs\\server.log. Usually started by tts.py; to run by hand:
 
@@ -130,6 +133,51 @@ def _watchdog(server, tracker: IdleTracker, idle_s: float) -> None:
             return
 
 
+def _install_custom_voices(app, speech) -> None:
+    """Saved voices (ROOT\\voices\\voices.json) come back on every start, and
+    DELETE /local/voices/{name} drops one from the running server.
+
+    Added to the app object at runtime; apps/openai_speech.py is unchanged.
+    The startup hook runs after the app's own (which loads the engine), and
+    uvicorn opens the port only once both are done.
+    """
+    from fastapi import Header, HTTPException
+
+    def enroll_saved() -> None:
+        eng = speech.engine()
+        for name, v in C.load_voices().items():
+            clip = C.VOICES_DIR / v.get("file", "")
+            if name in eng.builtin_voices:
+                log.warning("saved voice %r has a built-in name; skipped", name)
+                continue
+            if not clip.is_file():
+                log.warning("saved voice %r: clip %s missing; skipped", name, clip)
+                continue
+            try:
+                t = time.perf_counter()
+                eng.tts.add_voice(name, str(clip), denoise=bool(v.get("denoise", True)),
+                                  description=v.get("description", ""))
+                log.info("enrolled saved voice %r in %.2fs", name, time.perf_counter() - t)
+            except Exception:   # noqa: BLE001 — one bad clip must not stop the server
+                log.exception("could not enroll saved voice %r", name)
+
+    app.router.on_startup.append(enroll_saved)
+
+    def delete_voice(name: str, x_vieneu_local: str | None = Header(default=None)):
+        if x_vieneu_local != "1":
+            raise HTTPException(403, "forbidden")
+        eng = speech.engine()
+        if name in eng.builtin_voices:
+            raise HTTPException(409, f"'{name}' is a built-in voice")
+        if name not in eng.tts._preset_voices:
+            raise HTTPException(404, f"no voice '{name}'")
+        eng.tts.remove_voice(name)
+        log.info("removed voice %r", name)
+        return {"id": name, "deleted": True}
+
+    app.add_api_route("/local/voices/{name}", delete_voice, methods=["DELETE"])
+
+
 def _port_free() -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         try:
@@ -148,7 +196,9 @@ def main() -> int:
     log.info("starting (pid %d, root %s)", pid, C.ROOT)
     try:
         import uvicorn
-        from apps.openai_speech import app   # engine loads in the app's startup event
+        from apps import openai_speech as speech   # engine loads in the app's startup event
+        app = speech.app
+        _install_custom_voices(app, speech)
 
         tracker = IdleTracker(app)
         config = uvicorn.Config(tracker, host=C.HOST, port=C.PORT, workers=1,
